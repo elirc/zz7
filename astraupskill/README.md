@@ -1,0 +1,7 @@
+# zz7 receiving guard lab
+
+This course follows the actual purchase-order receiving path in [`src/services/purchaseOrderService.ts`](../src/services/purchaseOrderService.ts), especially `receivePurchaseOrder`, and its persistence contract in [`src/repositories/purchaseOrderRepository.ts`](../src/repositories/purchaseOrderRepository.ts). The regression concerns one request containing repeated entries for the same line item. Existing receipts are summed first; the corrected loop now also records each accepted request entry before checking the next entry. The transaction is therefore reached only after the whole payload is within the ordered quantity.
+
+The runnable evidence is [`astraupskill/evidence/crud-b08-astra-runtime.log`](evidence/crud-b08-astra-runtime.log), driven by [`tests/runtime-purchase-receiving.test.mjs`](../tests/runtime-purchase-receiving.test.mjs). It loads the production TypeScript module through the local VM loader and supplies explicit repository, Prisma and repository adapters; the real serializer and errors execute. The doubles prove branch ordering and write suppression; they do not prove PostgreSQL transaction isolation or concurrent request behavior. Read the worked change before the practice chapter, then use the trace lab to predict the write set.
+
+The intended audience is a maintainer who already understands basic TypeScript and needs to reason about aggregate invariants at an application boundary. Keep the ordered quantity and receipt total visible while reviewing any future change.

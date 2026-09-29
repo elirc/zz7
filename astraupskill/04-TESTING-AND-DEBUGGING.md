@@ -1,0 +1,7 @@
+# Testing and debugging
+
+The test command is `node --experimental-vm-modules --test tests/runtime-purchase-receiving.test.mjs`. The test imports the real `purchaseOrderService.ts` through [`tests/helpers/load-typescript.mjs`](../tests/helpers/load-typescript.mjs). Stubs stand at dependency seams only: the Prisma enum module, transaction wrapper, repository methods and inert Zod schema builders. Real errors, serializer and transition function execute; schema parsing does not. The repository double is tenant-aware and records every receipt, status, and audit attempt.
+
+When debugging a failing duplicate test, inspect three values in order: the persisted total map after receipt loading, the incoming quantity, and the accumulator immediately before the next entry. A useful temporary trace is `lineId, previous, incoming, cumulative`. If the second entry still reports previous zero, the update occurs after the loop or updates a different key. If the rejection happens but receipt writes are nonempty, the transaction boundary moved above validation. If the successful case records status `po-1`, the test double has the repository argument order wrong; the actual method receives tenant, purchase-order id, next status, optional received-at date, and transaction client.
+
+The evidence file records 6 passing Node tests. It does not substitute for a live Prisma test: no SQL is generated, no HTTP route is mounted, and concurrency is not exercised. Those are explicit follow-up limits rather than reasons to weaken the branch assertions.

@@ -1,0 +1,7 @@
+# Concepts: cumulative validation
+
+A receipt request is a batch, not a set of independent commands. Let `P[l]` be quantity already posted for line `l`, and let the request entries be `r1 ... rn`. The safe invariant after entry `k` is `P[l] + sum(receipts through k for l) <= ordered[l]`. A check against only `P[l] + rk` enforces the invariant for each isolated entry but loses earlier entries in the same request. That distinction explains why two quantities 7 and 4 can evade a limit of 10 when the old total is zero.
+
+The service also enforces ownership by looking up the purchase order with both tenant and id, and it rejects line ids absent from that order. These are separate boundaries: tenant scope protects which aggregate is read; line membership protects which children can be written. Status checks prevent receiving a draft or closed order. Only after all checks pass does the transaction create receipt rows and update lifecycle state.
+
+The fix mutates the validation accumulator after a successful check. It does not claim to solve concurrent requests: two transactions can still race unless the database isolation or a conditional write protects the aggregate. The existing `$transaction` is preserved. A reviewer should ask whether quantities are nonnegative and finite at the input boundary, because this patch addresses duplicate accumulation and does not replace schema validation.
