@@ -35,12 +35,14 @@
 **What to look for:** `createPurchaseOrder()`, `approvePurchaseOrder()`, and `receivePurchaseOrder()`.
 **What to trace:** Called by `src/app/api/purchase-orders/route.ts` and child routes under `src/app/api/purchase-orders/[purchaseOrderId]/**`; it calls `src/repositories/purchaseOrderRepository.ts`, `src/repositories/sourcingRepository.ts`, and `src/repositories/auditLogRepository.ts`.
 **What a junior would likely miss:** Receiving validates cumulative quantity across prior receipts, not just the current payload.
+**Note:** in this repository it validates against prior receipts *and* earlier entries in the same payload, because each entry is added to the running total before the next one is checked (`purchaseOrderService.ts:223-226`).
 
 ## Step 7 — src/repositories/purchaseOrderRepository.ts
 **Why read this:** It shows how transactional workflow code still delegates database writes to a repository.
 **What to look for:** `findById()`, `create()`, `approve()`, `createReceipt()`, and `updateStatus()`.
 **What to trace:** Called by `src/services/purchaseOrderService.ts`; it calls Prisma directly.
 **What a junior would likely miss:** Receipt creation preserves ordered line-item IDs so downstream discrepancy logic stays trustworthy.
+**Correction:** receipt *line items* are checked against the PO before `createReceipt()` is called, but *discrepancies* are not. `createReceipt()` writes whatever `purchaseOrderLineItemId` each discrepancy carries (`purchaseOrderRepository.ts:163-169`), and the service never checks them. A discrepancy can point at another PO's line, or another tenant's, and the `RECEIVING_DISCREPANCY` report would then print that other PO's number (`dashboardRepository.ts:188-208`). Note also that `approve()` and `updateStatus()` use `updateMany` with `{ id, tenantId }` and no status condition (`:99-128`), which is why the approval race exists.
 
 ## Step 8 — src/services/exportJobService.ts
 **Why read this:** It is the async workflow example in the codebase.
@@ -71,3 +73,88 @@
 **What to look for:** The invalid transition assertion around `assertPurchaseOrderStatusTransition()`.
 **What to trace:** Calls validation logic in `src/lib/validation/purchaseOrderSchemas.ts`.
 **What a junior would likely miss:** Transition rules are cheap to test and expensive to debug in production if left untested.
+**Also notice:** the test checks one forbidden edge and one allowed edge. It does not check that the states the service actually produces are all allowed. The missing `PARTIALLY_RECEIVED → PARTIALLY_RECEIVED` edge (exercise 4) is exactly the kind of bug a table-driven test over the service's real outputs would catch.
+
+---
+
+## Exercises
+
+Each exercise names the files to open and has an answer you can check against. Do them in order; later ones assume earlier ones. Line numbers refer to the files at the commit these docs ship with.
+
+### Exercise 1 — Who can run exports?
+
+Open `src/app/api/export-jobs/run-pending/route.ts` and `src/lib/validation/authSchemas.ts:49-96`. List every membership role that can call `POST /api/export-jobs/run-pending`.
+
+**Answer:** the route requires `report.export` (`run-pending/route.ts:19`). `ORG_ADMIN`, `PROCUREMENT_MANAGER`, `BUYER`, `AP_CLERK`, and `ANALYST` have it; `VIEWER` does not. Any `SUPER_ADMIN` passes too (`authSchemas.ts:111-113`). The runner processes everyone's pending jobs in the tenant, not just their own (`exportJobService.ts:68`).
+
+### Exercise 2 — Who can call the seed route?
+
+Open `src/app/api/seed-demo/route.ts` and `src/lib/http/route.ts:91-101`.
+
+**Answer:** anyone, with no cookie. `withPublicRoute()` only wraps errors. On a seeded database the response includes the admin password (`seedDemoService.ts:22-30`).
+
+### Exercise 3 — Can Marco approve his own PO?
+
+Marco is `PROCUREMENT_MANAGER`. Open `purchaseOrderService.ts:33-156`. Marco creates a PO with `POST /api/purchase-orders`, then calls approve on it.
+
+**Answer:** yes. `createPurchaseOrder()` sets `requestedById: session.userId` (`:98`), and `approvePurchaseOrder()` never reads `requestedById`. Both permissions are in his role. The audit log will show the same `actorUserId` on `purchaseOrder.created` and `purchaseOrder.approved`.
+
+### Exercise 4 — Receive a PO in three deliveries
+
+PO with one line of 120 units, status `APPROVED`. Deliveries arrive as 40, 40, 40. Walk `receivePurchaseOrder()` (`purchaseOrderService.ts:158-295`) for each, and look up each `assertPurchaseOrderStatusTransition()` call in `purchaseOrderSchemas.ts:75-86`.
+
+**Answer:**
+- Delivery 1: prior 0, cumulative 40 ≤ 120. Not complete, so `nextStatus = PARTIALLY_RECEIVED`. Guard `APPROVED → PARTIALLY_RECEIVED` is allowed. Status becomes `PARTIALLY_RECEIVED`.
+- Delivery 2: status check at `:182-187` passes. Prior 40, cumulative 80 ≤ 120. Still partial, so `nextStatus = PARTIALLY_RECEIVED`. The status is unchanged, so the guard at `:240-243` is skipped and the receipt is written.
+- Delivery 3: prior 80, cumulative 120 = 120, so `nextStatus = RECEIVED`; `PARTIALLY_RECEIVED → RECEIVED` is in the map.
+
+This follows from reading `purchaseOrderService.ts:182-243`. In the sibling `organized-experiment-zz7`, delivery 2 fails with a 500 because the guard there runs unconditionally.
+
+### Exercise 5 — Over-receive in one request
+
+Same PO, fresh, `APPROVED`. Post one receipt with `lineItems: [{ L1, 120 }, { L1, 120 }]`.
+
+**Answer:** rejected with 409. The first entry brings the running total to 120 (`:223-226`); the second entry is then checked as 120 + 120 = 240 > 120 (`:217-221`).
+
+### Exercise 6 — Why is a double approve a 500?
+
+Open `purchaseOrderSchemas.ts:92-94` and `src/lib/http/route.ts:50-69`.
+
+**Answer:** the guard throws `new Error(...)`. `handleRouteError()` only maps `ZodError` and `AppError` subclasses; everything else becomes 500. Using `ConflictError` from `src/lib/http/errors.ts:40-44` would give 409. That change would also turn exercise 4's failure into a 409, which is a better message for the same bug, not a fix.
+
+### Exercise 7 — Find the race
+
+Open `exportJobService.ts:67-123` and `exportJobRepository.ts:57-79`. Two tabs call run-pending at the same moment. What happens to a single pending job?
+
+**Answer:** both calls read it as `PENDING` (`:68`), both call `markRunning()` (an update by `id` with no status condition), both build rows, both mark it `SUCCEEDED`, and both write an `exportJob.completed` audit row. The fix is to make the claim conditional: `updateMany({ where: { id, status: "PENDING" } })` and skip the job when `count` is 0.
+
+### Exercise 8 — The date filter that does nothing
+
+Open `reportSchemas.ts:38-45`, `reportService.ts:40-44`, `exportJobService.ts:75-82`, and `dashboardRepository.ts:55-61`. Save a report with `dateFrom: "2030-01-01"` and export it.
+
+**Answer:** every row is returned. The `Date` is stored in a `Json` column as a string; `Date < string` compares a number with `NaN`, which is always `false`. See `docs/learning/flow-traces.md`, last flow.
+
+### Exercise 9 — What does an analyst see on /purchase-orders?
+
+Erin is `ANALYST`. Open `src/app/api/purchase-orders/route.ts:36` and `src/hooks/use-purchase-orders-data.ts:64-76`.
+
+**Answer:** the API returns 403, because `ANALYST` lacks `purchaseOrder.read`. The hook catches the error and returns three hard-coded POs (`PO-1048`, `PO-1041`, `PO-1035`). Erin sees invented data with no error. Meanwhile her dashboard shows real PO numbers from her tenant, because `/api/dashboard` has no permission check (`dashboard/route.ts:14`).
+
+### Exercise 10 — Unused code
+
+Find every exported function or schema in `src/lib/validation/**` that no file in `src/` (outside `src/test/`) uses.
+
+**Answer:** `sessionClaimsSchema`, `assertTenantScope` (test only), `rfqUpdateSchema`, `assertRfqStatusTransition`, `vendorUpdateSchema`, `vendorListQuerySchema`, `VendorCreateInput`. Re-exported enums such as `rfqStatusSchema` are used only inside their own file. Outside validation: `hasPermission()` (`permissions.ts:38-48`), `reportService.getReport()` and `reportService.listExportJobs()` (`reportService.ts:58-74`), `reportRepository.listExportJobsForTenant()`, and `authRepository.countOrganizations()`. The `reportService` header says it is called by the export-jobs route (`reportService.ts:5`); that route actually calls `exportJobService.listExportJobs()` (`export-jobs/route.ts:16`).
+
+## Reading rungs
+
+If you want a shorter path, read in these rungs and stop when you can answer the rung's question.
+
+| Rung | Files | Question you should be able to answer |
+|---|---|---|
+| 1 | `route.ts`, `errors.ts` | Which thrown values become 400, 401, 403, 404, 409, 500? |
+| 2 | `authService.ts`, `session.ts`, `authRepository.ts` | What five things must be true for a cookie to resolve to a session? |
+| 3 | `authSchemas.ts`, every `route.ts` under `src/app/api` | Which routes have no permission, and which are public? |
+| 4 | `purchaseOrderService.ts`, `purchaseOrderSchemas.ts`, `purchaseOrderRepository.ts` | Exercises 3 to 6 |
+| 5 | `exportJobService.ts`, `exportJobRepository.ts`, `dashboardRepository.ts` | Exercises 7 and 8 |
+| 6 | `src/hooks/*.ts`, `src/components/**` | Exercise 9; which buttons call an API? |
